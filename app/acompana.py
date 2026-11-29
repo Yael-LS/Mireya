@@ -66,8 +66,11 @@ _context_cache: tuple[float, str] = (0.0, "")
 
 
 def _forget_context() -> None:
-    global _context_cache
+    """Cambió su Playlist: lo que el chat sabe de ella se vuelve a leer."""
+    global _context_cache, _playlist_cache
     _context_cache = (0.0, "")
+    _playlist_cache = (0.0, [])
+    _title_cache.clear()
 
 
 def _mx_day(iso: str) -> str:
@@ -438,13 +441,30 @@ def _same_name(target: str, names: list[str | None]) -> bool:
     return False
 
 
-def _from_playlist(target: str) -> dict | None:
-    """Si es una serie de su Playlist, la tarjeta es la que ella registró, no una búsqueda."""
+# Cachés del chat: sus series (1 min) y lo que ya se buscó en TMDB (30 min). Se
+# vacían con _forget_context() cada vez que ella cambia algo de su Playlist.
+PLAYLIST_TTL = 60
+TITLE_TTL = 30 * 60
+_playlist_cache: tuple[float, list[dict]] = (0.0, [])
+_title_cache: dict[tuple, tuple[float, dict | None]] = {}
+
+
+def _playlist_rows() -> list[dict] | None:
+    global _playlist_cache
+    if time.time() - _playlist_cache[0] < PLAYLIST_TTL:
+        return _playlist_cache[1]
     try:
         rows = get_supabase().table(SERIES).select("tmdb_id,title,alt_title,original_title,year").execute().data or []
     except Exception:
         logger.exception("No se pudo revisar la Playlist para el enlace de TMDB")
         return None
+    _playlist_cache = (time.time(), rows)
+    return rows
+
+
+def _from_playlist(target: str) -> dict | None:
+    """Si es una serie de su Playlist, la tarjeta es la que ella registró, no una búsqueda."""
+    rows = _playlist_rows() or []
     for row in rows:
         if row.get("tmdb_id") and _same_name(target, [row.get("title"), row.get("alt_title"), row.get("original_title")]):
             return {"media": "tv", "id": row["tmdb_id"], "title": row["title"], "year": row.get("year"), "url": f"{TMDB_SITE}/tv/{row['tmdb_id']}"}
@@ -458,13 +478,26 @@ def find_title(titulo: str, tipo: str = "", anio: str = "", temporada: int | Non
     target = _norm(titulo)
     if len(target) < 2 or target in GENERIC_TITLES:
         return None
+    key = (target, tipo, str(anio)[:4], temporada, episodio)
+    cached = _title_cache.get(key)
+    if cached and time.time() - cached[0] < TITLE_TTL:
+        return dict(cached[1]) if cached[1] else None
+    try:
+        item = _find_title(titulo, target, tipo, anio, temporada, episodio)
+    except HTTPException:
+        return None  # TMDB no respondió: no se guarda, se vuelve a intentar la próxima vez.
+    if len(_title_cache) > 500:
+        _title_cache.clear()
+    # También se recuerda «no existe», para no buscar lo mismo en cada mensaje.
+    _title_cache[key] = (time.time(), item)
+    return dict(item) if item else None
+
+
+def _find_title(titulo: str, target: str, tipo: str, anio: str, temporada: int | None, episodio: int | None) -> dict | None:
     want = "movie" if tipo.startswith("pel") else ("tv" if tipo else "")
     item = _from_playlist(target) if want != "movie" else None
     if not item:
-        try:
-            found = [r for r in _tmdb("/search/multi", query=titulo, language="es-MX", include_adult="false").get("results", []) if r.get("media_type") in ("tv", "movie")]
-        except HTTPException:
-            return None
+        found = [r for r in _tmdb("/search/multi", query=titulo, language="es-MX", include_adult="false").get("results", []) if r.get("media_type") in ("tv", "movie")]
         # Solo obras cuyo nombre de verdad coincide; antes bastaba con que fuera del
         # tipo pedido y «k-drama» terminaba en un dorama cualquiera.
         found = [r for r in found[:10] if _same_name(target, [r.get("name"), r.get("title"), r.get("original_name"), r.get("original_title")])]
@@ -518,8 +551,13 @@ def tmdb_card(request: Request, media: Literal["tv", "movie"], id: int, season: 
         card = dict(cached[1])
     else:
         data = _tmdb(f"/{media}/{id}", language="es-MX")
+        # En inglés también: el nombre sirve para reconocer la obra si el chat la nombra así.
+        try:
+            english = _tmdb(f"/{media}/{id}", language="en-US")
+        except HTTPException:
+            english = {}
         if not data.get("overview"):
-            data["overview"] = _tmdb(f"/{media}/{id}", language="en-US").get("overview")
+            data["overview"] = english.get("overview")
         genres = [g["name"] for g in data.get("genres") or []]
         countries = data.get("origin_country") or [c.get("iso_3166_1") for c in data.get("production_countries") or []]
         card = {
@@ -527,6 +565,7 @@ def tmdb_card(request: Request, media: Literal["tv", "movie"], id: int, season: 
             "id": id,
             "title": data.get("name") or data.get("title"),
             "original_title": data.get("original_name") or data.get("original_title"),
+            "english_title": english.get("name") or english.get("title"),
             "year": (data.get("first_air_date") or data.get("release_date") or "")[:4] or None,
             "kind": "película" if media == "movie" else KIND_LABELS[_kind(countries, [g["id"] for g in data.get("genres") or []])],
             "genres": genres[:3],

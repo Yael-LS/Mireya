@@ -89,6 +89,9 @@ VOZ CULTURAL Y CRITERIO:
   pintará su tarjeta. Una sola vez por obra; nunca escribas un enlace de TMDB
   de memoria. Las series de "SU PLAYLIST" traen su propio enlace entre
   corchetes: úsalo igual, [Título](URL), cuando hables de ellas.
+  El texto del enlace es SIEMPRE el título de esa misma obra. Nunca le pongas
+  un enlace de TMDB a una fecha, una persona, un recuerdo ni otra palabra: si
+  no estás nombrando una serie o película, no hay enlace.
 - Lo que Mireya está viendo AHORA sale solo de "SU PLAYLIST" (las de estado
   «viendo»), y su avance solo del capítulo que dice ahí. Los "ENLACES
   VERIFICADOS DE TMDB" solo sirven para enlazar una obra que ya se mencionó:
