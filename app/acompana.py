@@ -11,6 +11,7 @@ import os
 import time
 import unicodedata
 from datetime import date, datetime, timedelta, timezone
+from difflib import SequenceMatcher
 from typing import Literal
 
 import requests
@@ -112,6 +113,8 @@ def chat_context() -> str:
     if song_lines:
         lines += ["Canciones que la acompañan:", *song_lines]
     series_lines = []
+    if series:
+        series_lines.append("(«viendo» es lo que ve ahora; cada serie trae su enlace de TMDB entre corchetes)")
     for show in series:
         watched = [e for e in episodes if e["series_id"] == show["id"]]
         line = f"- {show['title']} ({KIND_LABELS.get(show.get('kind') or '', 'serie')}, {STATUS_LABELS.get(show['status'], show['status'])}"
@@ -121,6 +124,9 @@ def chat_context() -> str:
         if show.get("rating"):
             line += f", le dio {show['rating']} de 5 corazones"
         line += ")"
+        if show.get("tmdb_id"):
+            # Su enlace real: así el chat pinta la tarjeta de la serie que ella registró.
+            line += f" [{TMDB_SITE}/tv/{show['tmdb_id']}]"
         if show.get("share"):
             if show.get("characters"):
                 line += f"; personajes favoritos: {', '.join(show['characters'][:6])}"
@@ -134,7 +140,7 @@ def chat_context() -> str:
         series_lines.append(line)
     if series_lines:
         lines += ["Series, k-dramas y animes que registró:", *series_lines]
-    text = "\n".join(lines)[:5000]
+    text = "\n".join(lines)[:6500]
     _context_cache = (time.time(), text)
     return text
 
@@ -406,45 +412,90 @@ def _norm(text: str | None) -> str:
     return "".join(ch for ch in unicodedata.normalize("NFD", (text or "").lower()) if ch.isalnum())
 
 
+# Palabras que el extractor a veces confunde con títulos: un género no es una obra.
+GENERIC_TITLES = {
+    "anime", "animes", "kdrama", "kdramas", "cdrama", "cdramas", "jdrama", "jdramas", "dorama", "doramas",
+    "drama", "dramas", "serie", "series", "pelicula", "peliculas", "musica", "cancion", "canciones",
+    "playlist", "netflix", "television", "tv", "capitulo", "capitulos", "episodio", "episodios",
+}
+
+
+def _same_name(target: str, names: list[str | None]) -> bool:
+    """El título buscado y el de TMDB son el mismo, salvo detalles ("Bungo"/"Bungou",
+    "Big Bang Theory"/"The Big Bang Theory"). Que solo lo contenga no basta:
+    «k-drama» no es «Romance a lo k-drama»."""
+    for name in names:
+        name = _norm(name)
+        if not name:
+            continue
+        if name == target:
+            return True
+        short, long = sorted((name, target), key=len)
+        if short in long and len(short) / len(long) >= 0.6:
+            return True
+        if SequenceMatcher(None, name, target).ratio() >= 0.85:
+            return True
+    return False
+
+
+def _from_playlist(target: str) -> dict | None:
+    """Si es una serie de su Playlist, la tarjeta es la que ella registró, no una búsqueda."""
+    try:
+        rows = get_supabase().table(SERIES).select("tmdb_id,title,alt_title,original_title,year").execute().data or []
+    except Exception:
+        logger.exception("No se pudo revisar la Playlist para el enlace de TMDB")
+        return None
+    for row in rows:
+        if row.get("tmdb_id") and _same_name(target, [row.get("title"), row.get("alt_title"), row.get("original_title")]):
+            return {"media": "tv", "id": row["tmdb_id"], "title": row["title"], "year": row.get("year"), "url": f"{TMDB_SITE}/tv/{row['tmdb_id']}"}
+    return None
+
+
 def find_title(titulo: str, tipo: str = "", anio: str = "", temporada: int | None = None, episodio: int | None = None) -> dict | None:
     """Busca en TMDB una serie o película que se mencionó en el chat y devuelve su
     enlace verificado (con el capítulo, si se habló de uno). Nunca lanza: si TMDB
     no responde o no la encuentra, el chat sigue sin tarjeta."""
-    try:
-        found = [r for r in _tmdb("/search/multi", query=titulo, language="es-MX", include_adult="false").get("results", []) if r.get("media_type") in ("tv", "movie")]
-    except HTTPException:
-        return None
-    if not found:
+    target = _norm(titulo)
+    if len(target) < 2 or target in GENERIC_TITLES:
         return None
     want = "movie" if tipo.startswith("pel") else ("tv" if tipo else "")
-    target = _norm(titulo)
+    item = _from_playlist(target) if want != "movie" else None
+    if not item:
+        try:
+            found = [r for r in _tmdb("/search/multi", query=titulo, language="es-MX", include_adult="false").get("results", []) if r.get("media_type") in ("tv", "movie")]
+        except HTTPException:
+            return None
+        # Solo obras cuyo nombre de verdad coincide; antes bastaba con que fuera del
+        # tipo pedido y «k-drama» terminaba en un dorama cualquiera.
+        found = [r for r in found[:10] if _same_name(target, [r.get("name"), r.get("title"), r.get("original_name"), r.get("original_title")])]
+        if not found:
+            return None
 
-    def score(r: dict) -> float:
-        names = [r.get("name"), r.get("title"), r.get("original_name"), r.get("original_title")]
-        year = (r.get("first_air_date") or r.get("release_date") or "")[:4]
-        points = 0.0
-        if any(_norm(n) == target for n in names if n):
-            points += 10
-        if want and r["media_type"] == want:
-            points += 4
-        if anio and year == str(anio)[:4]:
-            points += 3
-        if episodio and r["media_type"] == "tv":
-            points += 2
-        return points + min(float(r.get("popularity") or 0), 200) / 100
+        def score(r: dict) -> float:
+            names = [r.get("name"), r.get("title"), r.get("original_name"), r.get("original_title")]
+            year = (r.get("first_air_date") or r.get("release_date") or "")[:4]
+            points = 0.0
+            if any(_norm(n) == target for n in names if n):
+                points += 10
+            if want and r["media_type"] == want:
+                points += 4
+            if anio and year == str(anio)[:4]:
+                points += 3
+            if episodio and r["media_type"] == "tv":
+                points += 2
+            return points + min(float(r.get("popularity") or 0), 200) / 100
 
-    best = max(found[:8], key=score)
-    # Sin coincidencia de nombre, solo se acepta si es claramente lo que buscaba.
-    if score(best) < 4:
-        return None
-    media = best["media_type"]
-    item = {
-        "media": media,
-        "id": best["id"],
-        "title": best.get("name") or best.get("title"),
-        "year": (best.get("first_air_date") or best.get("release_date") or "")[:4] or None,
-        "url": f"{TMDB_SITE}/{media}/{best['id']}",
-    }
+        best = max(found, key=score)
+        media = best["media_type"]
+        item = {
+            "media": media,
+            "id": best["id"],
+            "title": best.get("name") or best.get("title"),
+            "year": (best.get("first_air_date") or best.get("release_date") or "")[:4] or None,
+            "url": f"{TMDB_SITE}/{media}/{best['id']}",
+        }
+    media = item["media"]
+    best = {"id": item["id"]}
     if media == "tv" and episodio:
         season = temporada or 1
         try:

@@ -24,7 +24,7 @@ from pydantic import BaseModel, Field
 from qdrant_client.models import PointIdsList
 
 import app.vectorstore
-from app.agent import FALLBACK_MODELS, THINKING, config_for
+from app.agent import FALLBACK_MODELS, THINKING, config_for, today_mx
 from app.chunking import load_and_chunk
 from app.config import COLLECTION_NAME, get_google_api_key
 from app.database import get_supabase
@@ -426,6 +426,8 @@ class ItemPatch(BaseModel):
     title: str | None = Field(default=None, min_length=1, max_length=200)
     note: str | None = Field(default=None, max_length=300)
     hidden: bool | None = None
+    moment_date: date | None = None
+    clear_moment_date: bool = False
 
 
 class PhotoIn(BaseModel):
@@ -469,13 +471,47 @@ def add_item(body: ItemIn, authorization: str | None = Header(default=None)):
 @router.patch("/items/{item_id}")
 def update_item(item_id: uuid.UUID, body: ItemPatch, authorization: str | None = Header(default=None)):
     verify_api_key(authorization)
-    changes = body.model_dump(exclude_none=True)
+    changes = body.model_dump(exclude_none=True, exclude={"moment_date", "clear_moment_date"})
+    if body.moment_date:
+        if body.moment_date > today_mx():
+            raise HTTPException(status_code=422, detail="Ese día todavía no llega.")
+        changes["moment_date"] = body.moment_date.isoformat()
+    elif body.clear_moment_date:
+        changes["moment_date"] = None
     if not changes:
         raise HTTPException(status_code=422, detail="No hay cambios.")
     result = get_supabase().table(TABLE).update(changes).eq("id", str(item_id)).execute()
     if not result.data:
         raise HTTPException(status_code=404, detail="No encontré ese elemento.")
-    return result.data[0]
+    row = result.data[0]
+    if "moment_date" in changes and row.get("kind") == "moment" and row.get("source") == "manual":
+        _redate_memory(row.get("source_ref"), changes["moment_date"])
+    return _with_photo_urls([row])[0]
+
+
+def _redate_memory(chunk_id: str | None, day: str | None) -> None:
+    """El momento que ella agregó a mano también vive como recuerdo del chat (ver
+    add_moment): su fecha cambia con él, en «cuándo pasó» y en el texto. El vector
+    no se recalcula; una fecha casi no mueve el significado y así no gasta embeddings."""
+    if not chunk_id or not chunk_id.startswith("memory-"):
+        return
+    try:
+        client = app.vectorstore.get_client()
+        pid = app.vectorstore.point_id(chunk_id)
+        points = client.retrieve(COLLECTION_NAME, ids=[pid], with_payload=True, with_vectors=False)
+        payload = (points[0].payload or {}) if points else {}
+        if payload.get("section") != app.vectorstore.MEMORY_SECTION or payload.get("chunk_id") != chunk_id:
+            return
+        text = re.sub(r"\s*Fecha: \d{4}-\d{2}-\d{2}\.", "", payload.get("text", "")).strip()
+        if day:
+            text += f" Fecha: {day}."
+            client.set_payload(COLLECTION_NAME, payload={"text": text, "happened_on": day}, points=[pid])
+        else:
+            client.set_payload(COLLECTION_NAME, payload={"text": text}, points=[pid])
+            client.delete_payload(COLLECTION_NAME, keys=["happened_on"], points=[pid])
+        logger.info(f"[recuerdo] {chunk_id} ahora pasó el {day}")
+    except Exception:
+        logger.exception(f"No se pudo cambiar la fecha del recuerdo {chunk_id}")
 
 
 @router.delete("/items/{item_id}", status_code=204)
@@ -539,7 +575,8 @@ def add_moment(request: Request, body: MomentIn, authorization: str | None = Hea
         memory += f" {body.note.strip()}"
     if moment_date:
         memory += f" Fecha: {moment_date}."
-    refs = ingest_memory(memory)
+    # La fecha también va como «cuándo pasó», para el calendario de Recuerdos y el biógrafo.
+    refs = ingest_memory(memory, {"happened_on": moment_date} if moment_date else None)
 
     row = {
         "kind": "moment",

@@ -87,7 +87,13 @@ VOZ CULTURAL Y CRITERIO:
   "ENLACES VERIFICADOS DE TMDB", la primera vez que nombres esa obra (o ese
   capítulo) escríbela en Markdown con su enlace, [Título](URL), y el chat
   pintará su tarjeta. Una sola vez por obra; nunca escribas un enlace de TMDB
-  de memoria.
+  de memoria. Las series de "SU PLAYLIST" traen su propio enlace entre
+  corchetes: úsalo igual, [Título](URL), cuando hables de ellas.
+- Lo que Mireya está viendo AHORA sale solo de "SU PLAYLIST" (las de estado
+  «viendo»), y su avance solo del capítulo que dice ahí. Los "ENLACES
+  VERIFICADOS DE TMDB" solo sirven para enlazar una obra que ya se mencionó:
+  no prueban que ella la vea ni le guste. Si una serie está «terminada», no
+  digas que va a la mitad.
 
 SEGURIDAD Y FIDELIDAD:
 - El contexto RAG es la única fuente de hechos sobre Mireya. Si no contiene la
@@ -102,6 +108,10 @@ SEGURIDAD Y FIDELIDAD:
   ocurrió; «contado el …» es solo el día en que Mireya lo escribió, no
   necesariamente cuándo pasó. Úsalas para ubicar los momentos en el tiempo
   («hace unos meses», «en mayo»), sin inventar fechas que no estén ahí.
+  Un recuerdo que dice el día pero no el año («el 17 de septiembre») no tiene
+  año: nunca lo tomes de otro recuerdo ni lo adivines. Si otro recuerdo del
+  mismo momento sí trae la fecha completa («Fecha: 2026-09-17», «pasó el …»),
+  usa esa. Si no hay año, no calcules cuánto tiempo ha pasado.
 - No inventes ni reveles contraseñas, ubicaciones privadas, datos bancarios u
   otra información sensible. Si se solicita, explica brevemente que no puedes
   ayudar con ello y ofrece conversar sobre información pública disponible.
@@ -135,6 +145,8 @@ de forma EXPLÍCITA por su título:
    una película del mismo nombre: decide por el contexto de la frase.
 
 No inventes títulos que no estén en el texto ni infieras obras "probables".
+Un género o una palabra suelta no es un título: "k-drama", "anime", "series",
+"música" o "película" nunca van en la lista.
 
 Responde ÚNICAMENTE con JSON válido, sin texto adicional, sin backticks,
 con este formato exacto:
