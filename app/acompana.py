@@ -8,6 +8,7 @@ sepa» encendido.
 
 import logging
 import os
+import re
 import time
 import unicodedata
 from datetime import date, datetime, timedelta, timezone
@@ -110,6 +111,9 @@ def chat_context() -> str:
     for song in songs[:20]:
         mood = song.get("mood_label") or MOOD_LABELS.get(song.get("mood") or "", "")
         line = f"- «{song['title']}» de {song['artist']} (agregada el {_mx_day(song['created_at'])}{', ' + mood if mood else ''})"
+        if song.get("spotify_url"):
+            # Su enlace real: sin él, el modelo a veces escribía uno inventado.
+            line += f" [{song['spotify_url']}]"
         if song.get("share") and song.get("note"):
             line += f": ella escribió «{_clip(song['note'], 280)}»"
         song_lines.append(line)
@@ -198,6 +202,86 @@ def search_spotify(request: Request, q: str = Query(min_length=1, max_length=120
             "spotify_url": (track.get("external_urls") or {}).get("spotify"),
         })
     return songs
+
+
+# ---------- Reproductores de Spotify en el chat ----------
+
+SPOTIFY_ID = re.compile(r"^[A-Za-z0-9]{22}$")
+_track_cache: dict[tuple[str, str], tuple[float, dict]] = {}
+
+
+def _spotify_get(url: str, **params) -> requests.Response:
+    return requests.get(url, params=params, headers={"Authorization": f"Bearer {_get_access_token()}"}, timeout=10)
+
+
+def _song_named(label: str, name: str) -> bool:
+    """¿El texto del enlace nombra esta canción? Acepta «Out Of The Woods» para
+    «Out Of The Woods (Taylor's Version)» y «"Lust For Life" de Drake»."""
+    text = _norm(label)
+    if not text:
+        return False
+    for candidate in {_norm(name), _norm(re.split(r"\s[\(\[-]", name)[0])}:
+        if candidate and (candidate in text or (candidate.startswith(text) and len(text) >= 0.6 * len(candidate))):
+            return True
+    return False
+
+
+def _track_out(track: dict) -> dict:
+    return {
+        "id": track["id"],
+        "title": track["name"],
+        "artist": ", ".join(a["name"] for a in track.get("artists", [])),
+    }
+
+
+def _check_track(track_id: str, label: str) -> dict:
+    # 1) El enlace que escribió el modelo, si existe y es de esa canción.
+    if SPOTIFY_ID.match(track_id):
+        response = _spotify_get(f"https://api.spotify.com/v1/tracks/{track_id}", market="MX")
+        if response.ok and _song_named(label, response.json().get("name", "")):
+            return {**_track_out(response.json()), "fixed": False}
+        if not response.ok and response.status_code not in (400, 404):
+            response.raise_for_status()
+    # 2) Si no, la canción que de verdad se llama así (primero las de su Playlist).
+    try:
+        mine = get_supabase().table(SONGS).select("spotify_id,title,artist").execute().data or []
+    except Exception:
+        mine = []
+    for song in mine:
+        if song.get("spotify_id") and _song_named(label, song["title"]):
+            return {"id": song["spotify_id"], "title": song["title"], "artist": song["artist"], "fixed": True}
+    query = re.sub(r"[«»\"“”]", " ", label).strip()
+    response = _spotify_get(SEARCH_URL, q=query, type="track", limit=10, market="MX")
+    response.raise_for_status()
+    for track in response.json().get("tracks", {}).get("items", []):
+        if _song_named(label, track["name"]):
+            return {**_track_out(track), "fixed": True}
+    return {"id": None, "title": None, "artist": None, "fixed": True}
+
+
+@router.get("/spotify/track")
+@limiter.limit("120/minute")
+def check_track(request: Request, id: str = Query(max_length=64), label: str = Query(max_length=200), authorization: str | None = Header(default=None)):
+    """El chat pinta un reproductor solo con una canción verificada. El modelo a
+    veces inventa el enlace o le pone el de otra canción: aquí se comprueba y, si
+    hace falta, se busca la que de verdad se llama como dice el mensaje. Sin
+    coincidencia, `id` es null y el chat deja solo el título."""
+    verify_api_key(authorization)
+    key = (id, _norm(label))
+    cached = _track_cache.get(key)
+    if cached and time.time() - cached[0] < 12 * 3600:
+        return cached[1]
+    try:
+        result = _check_track(id, label)
+    except Exception:
+        logger.exception("No se pudo verificar la canción en Spotify")
+        raise HTTPException(status_code=502, detail="Spotify no respondió.")
+    if len(_track_cache) > 1000:
+        _track_cache.clear()
+    _track_cache[key] = (time.time(), result)
+    if result["fixed"]:
+        logger.info(f"[spotify] enlace corregido: {label!r} {id} -> {result['id']}")
+    return result
 
 
 class SongIn(BaseModel):

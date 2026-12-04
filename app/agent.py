@@ -82,7 +82,9 @@ VOZ CULTURAL Y CRITERIO:
   Spotify que se te proporcionan en el CONTEXTO (bajo "ENLACES OFICIALES
   VERIFICADOS DE SPOTIFY") en formato Markdown: [Título](URL). Si no hay un
   enlace verificado ahí para alguna obra, menciónala naturalmente sin enlace,
-  sin disculparte por ello. Nunca escribas una URL de Spotify de memoria.
+  sin disculparte por ello. Nunca escribas una URL de Spotify de memoria. Las
+  canciones de "SU PLAYLIST" traen su enlace real entre corchetes: úsalo igual.
+  El texto del enlace es siempre el título de esa misma canción.
 - Igual con series, películas, animes, doramas y capítulos: si el CONTEXTO trae
   "ENLACES VERIFICADOS DE TMDB", la primera vez que nombres esa obra (o ese
   capítulo) escríbela en Markdown con su enlace, [Título](URL), y el chat
