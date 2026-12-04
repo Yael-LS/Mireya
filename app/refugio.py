@@ -567,12 +567,15 @@ def add_photo(request: Request, item_id: uuid.UUID, body: PhotoIn, authorization
 def add_moment(request: Request, body: MomentIn, authorization: str | None = Header(default=None)):
     verify_api_key(authorization)
     photo_path = _upload_photo(body.photo_base64, body.photo_type or "") if body.photo_base64 else None
-    moment_date = _valid_date(body.moment_date)
+    return create_moment(body.title, body.note, _valid_date(body.moment_date), photo_path)
 
+
+def create_moment(title: str, note: str | None, moment_date: str | None, photo_path: str | None) -> dict:
+    """Un momento feliz hecho a mano (desde el Refugio o desde una foto del chat)."""
     # También va a la memoria del chat, para que el biógrafo pueda recordarlo.
-    memory = f"Momento feliz de Mireya: {body.title.strip()}."
-    if body.note:
-        memory += f" {body.note.strip()}"
+    memory = f"Momento feliz de Mireya: {title.strip()}."
+    if note:
+        memory += f" {note.strip()}"
     if moment_date:
         memory += f" Fecha: {moment_date}."
     # La fecha también va como «cuándo pasó», para el calendario de Recuerdos y el biógrafo.
@@ -580,8 +583,8 @@ def add_moment(request: Request, body: MomentIn, authorization: str | None = Hea
 
     row = {
         "kind": "moment",
-        "title": body.title.strip(),
-        "note": (body.note or "").strip() or None,
+        "title": title.strip(),
+        "note": (note or "").strip() or None,
         "moment_date": moment_date,
         "photo_path": photo_path,
         "source": "manual",

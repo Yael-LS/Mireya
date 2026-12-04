@@ -69,6 +69,14 @@ create table if not exists public.refugio_lock (
 -- Reacción con corazón a un mensaje.
 alter table public.messages add column if not exists hearted boolean not null default false;
 
+-- Fotos en el chat: la foto vive en el bucket privado «refugio» (carpeta chat/).
+-- Un mensaje puede ser solo la foto, sin texto.
+alter table public.messages add column if not exists photo_path text;
+-- Si la guardó como momento del Refugio.
+alter table public.messages add column if not exists refugio_item_id uuid references public.refugio_items(id) on delete set null;
+alter table public.messages drop constraint if exists messages_content_check;
+alter table public.messages add constraint messages_content_check check (char_length(content) > 0 or photo_path is not null);
+
 -- Caja de ideas: lo que a Mireya le gustaría que su scrapbook tuviera después.
 create table if not exists public.scrapbook_ideas (
   id uuid primary key default gen_random_uuid(),

@@ -12,10 +12,11 @@ from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, HTTPException, Request, Header
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from slowapi import _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 
+from app import chat_photos
 from app.acompana import router as acompana_router
 from app.agent import CVAgent, STREAM_RESET
 from app.database import get_supabase
@@ -86,6 +87,7 @@ app.include_router(diario_lock_router)
 app.include_router(profile_photo_router)
 app.include_router(recuerdos_router)
 app.include_router(acompana_router)
+app.include_router(chat_photos.router)
 
 # Por defecto acepta clientes web; en producción se puede restringir con CORS_ORIGINS.
 cors_origins = [origin.strip() for origin in os.getenv("CORS_ORIGINS", "*").split(",") if origin.strip()]
@@ -155,6 +157,9 @@ class ChatRequest(BaseModel):
     # Responder el último mensaje ya guardado que se quedó sin respuesta, sin
     # que ella tenga que volver a escribirlo.
     retry: bool = False
+    # Una foto opcional (ya reducida en el celular); el mensaje puede ser solo la foto.
+    photo_base64: str | None = Field(default=None, max_length=8_000_000)
+    photo_type: str | None = Field(default=None, max_length=40)
 
 
 class IngestRequest(BaseModel):
@@ -193,17 +198,18 @@ def _history_for_session(session_id: uuid.UUID) -> list[types.Content]:
     """Devuelve solo la ventana reciente, en orden cronológico, para Gemini."""
     result = (
         get_supabase().table("messages")
-        .select("role,content,created_at")
+        .select("role,content,created_at,photo_path")
         .eq("session_id", str(session_id))
         .order("created_at", desc=True)
         .limit(MAX_HISTORY_MESSAGES)
         .execute()
     )
     rows = list(reversed(result.data or []))
+    # Una foto solo la ve el modelo en su turno; después queda como «[foto]».
     return [
         types.Content(
             role="model" if row["role"] == "assistant" else "user",
-            parts=[types.Part(text=row["content"])],
+            parts=[types.Part(text=f"[foto] {row['content']}".strip() if row.get("photo_path") else row["content"])],
         )
         for row in rows
     ]
@@ -243,7 +249,7 @@ def get_session_messages(session_id: uuid.UUID):
         .order("created_at")
         .execute()
     )
-    return result.data or []
+    return chat_photos.with_urls(result.data or [])
 
 
 class ReactionRequest(BaseModel):
@@ -279,6 +285,7 @@ def rename_session(session_id: uuid.UUID, body: RenameSessionRequest):
 @app.delete("/api/sessions/{session_id}", status_code=204, dependencies=[Depends(require_api_key)])
 def delete_session(session_id: uuid.UUID):
     _session_or_404(session_id)
+    chat_photos.forget_session(session_id)
     get_supabase().table("chat_sessions").delete().eq("id", str(session_id)).execute()
 
 
@@ -336,18 +343,29 @@ def chat_with_persistence(
             raise HTTPException(status_code=409, detail="Esta conversación no tiene mensajes pendientes de respuesta.")
         user_row = last[0]
         user_message = user_row["content"]
+        photo = chat_photos.load(user_row["photo_path"]) if user_row.get("photo_path") else None
         logger.info(f"[reintento] respondiendo mensaje pendiente {user_row['id']}")
     else:
         user_message = body.message.strip()
-        if not user_message:
+        if not user_message and not body.photo_base64:
             raise HTTPException(status_code=422, detail="El mensaje no puede estar vacío.")
         if len(user_message) > MAX_MESSAGE_LENGTH:
             raise HTTPException(status_code=400, detail=f"Mensaje demasiado largo (máx {MAX_MESSAGE_LENGTH} caracteres)")
         if SUSPICIOUS_PATTERNS.search(user_message):
             logger.warning(f"[posible_injection] mensaje sospechoso recibido: {user_message[:200]!r}")
-        user_row = db.table("messages").insert({"session_id": str(body.session_id), "role": "user", "content": user_message}).execute().data[0]
+        photo = None
+        row = {"session_id": str(body.session_id), "role": "user", "content": user_message}
+        if body.photo_base64:
+            photo_path, photo_bytes, photo_type = chat_photos.store(body.photo_base64, body.photo_type or "")
+            photo = (photo_bytes, photo_type)
+            row["photo_path"] = photo_path
+        try:
+            user_row = db.table("messages").insert(row).execute().data[0]
+        except Exception:
+            chat_photos.remove_photo(row.get("photo_path"))
+            raise
         if session["title"] == "Nueva conversación":
-            db.table("chat_sessions").update({"title": user_message[:80]}).eq("id", str(body.session_id)).execute()
+            db.table("chat_sessions").update({"title": user_message[:80] or "Una foto"}).eq("id", str(body.session_id)).execute()
 
     # La consulta se realiza DESPUÉS de persistir el mensaje actual: Gemini ve
     # únicamente los últimos N mensajes de esta sesión, nunca todo Supabase.
@@ -357,7 +375,7 @@ def chat_with_persistence(
 
     if not body.stream:
         try:
-            answer = agent.chat(user_message)
+            answer = agent.chat(user_message, photo)
             db.table("messages").insert({"session_id": str(body.session_id), "role": "assistant", "content": answer}).execute()
             return ResponsesResponse(id=response_id, model="mireya-ai", created_at=created_at, status="completed", output=[OutputItem(content=[OutputTextContent(text=answer)])])
         except Exception:
@@ -369,10 +387,10 @@ def chat_with_persistence(
 
     def stream_events():
         # Los ids de los mensajes viajan en el stream para poder reaccionar a ellos sin recargar.
-        yield sse_event("response.created", {"type": "response.created", "user_message_id": user_row["id"], "response": {"id": response_id, "object": "response", "model": "mireya-ai", "created_at": created_at, "status": "in_progress"}})
+        yield sse_event("response.created", {"type": "response.created", "user_message_id": user_row["id"], "photo_url": chat_photos.with_urls([user_row])[0].get("photo_url"), "response": {"id": response_id, "object": "response", "model": "mireya-ai", "created_at": created_at, "status": "in_progress"}})
         parts: list[str] = []
         try:
-            for text in agent.stream_chat(user_message):
+            for text in agent.stream_chat(user_message, photo):
                 if text is STREAM_RESET:
                     # La respuesta se cortó y vuelve a empezar: el frontend borra lo parcial.
                     parts.clear()

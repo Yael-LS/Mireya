@@ -39,9 +39,10 @@ THINKING = types.ThinkingConfig(thinking_level=THINKING_LEVEL)
 
 
 def config_for(model: str, config: types.GenerateContentConfig) -> types.GenerateContentConfig:
-    """Gemma no tiene "pensamiento" configurable: se le quita esa opción."""
+    """Gemma no tiene "pensamiento" ni resolución de imagen configurables: se le
+    quitan esas opciones (igual ve la foto, a ~258 tokens)."""
     if model.startswith("gemma"):
-        return config.model_copy(update={"thinking_config": None})
+        return config.model_copy(update={"thinking_config": None, "media_resolution": None})
     return config
 
 class StreamReset:
@@ -117,6 +118,11 @@ SEGURIDAD Y FIDELIDAD:
   año: nunca lo tomes de otro recuerdo ni lo adivines. Si otro recuerdo del
   mismo momento sí trae la fecha completa («Fecha: 2026-09-17», «pasó el …»),
   usa esa. Si no hay año, no calcules cuánto tiempo ha pasado.
+- Si el mensaje trae una foto, la ves SOLO en ese mensaje: coméntala con
+  calidez y detalle (colores, ambiente, lo que se nota), sin inventar quién
+  aparece, dónde fue ni qué pasó si nadie lo dice; pregúntalo con cariño. En
+  los mensajes siguientes una foto anterior aparece solo como «[foto]»: ya no
+  la ves, así que no describas detalles nuevos de ella.
 - No inventes ni reveles contraseñas, ubicaciones privadas, datos bancarios u
   otra información sensible. Si se solicita, explica brevemente que no puedes
   ayudar con ello y ofrece conversar sobre información pública disponible.
@@ -417,15 +423,21 @@ class CVAgent:
         if last_error:
             raise last_error
 
-    def stream_chat(self, user_message: str) -> Iterator[str | StreamReset]:
+    def stream_chat(self, user_message: str, photo: tuple[bytes, str] | None = None) -> Iterator[str | StreamReset]:
         """Genera texto incremental de Gemini usando el contexto RAG recuperado.
 
+        `photo` (bytes, tipo) va en este turno nada más, con resolución baja
+        (~250 tokens en la misma petición: no gasta peticiones de más).
         Puede emitir STREAM_RESET: quien consume debe descartar lo recibido.
         """
-        self.history.append(
-            types.Content(role="user", parts=[types.Part(text=user_message)])
-        )
-        config = self._generation_config(user_message)
+        parts = []
+        if photo:
+            parts.append(types.Part.from_bytes(data=photo[0], mime_type=photo[1]))
+        parts.append(types.Part(text=user_message or "[Te compartió esta foto, sin texto]"))
+        self.history.append(types.Content(role="user", parts=parts))
+        config = self._generation_config(user_message or "una foto que compartió")
+        if photo:
+            config = config.model_copy(update={"media_resolution": types.MediaResolution.MEDIA_RESOLUTION_LOW})
         output_parts: list[str] = []
         for text in self._stream_with_resilience(config):
             if text is STREAM_RESET:
@@ -439,10 +451,10 @@ class CVAgent:
                 types.Content(role="model", parts=[types.Part(text="".join(output_parts))])
             )
 
-    def chat(self, user_message: str) -> str:
+    def chat(self, user_message: str, photo: tuple[bytes, str] | None = None) -> str:
         """Compatibilidad para consumidores que solicitan respuesta no streaming."""
         parts: list[str] = []
-        for text in self.stream_chat(user_message):
+        for text in self.stream_chat(user_message, photo):
             if text is STREAM_RESET:
                 parts.clear()
             else:
