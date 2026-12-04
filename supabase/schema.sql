@@ -74,8 +74,18 @@ alter table public.messages add column if not exists hearted boolean not null de
 alter table public.messages add column if not exists photo_path text;
 -- Si la guardó como momento del Refugio.
 alter table public.messages add column if not exists refugio_item_id uuid references public.refugio_items(id) on delete set null;
+-- Varias fotos (hasta 4): sus rutas en orden, y cuáles guardó como momento del
+-- Refugio ({ruta: id del momento}). photo_path y refugio_item_id quedan para los
+-- mensajes de antes (se copian aquí abajo).
+alter table public.messages add column if not exists photo_paths text[] not null default '{}';
+alter table public.messages add column if not exists photo_moments jsonb not null default '{}'::jsonb;
+update public.messages set photo_paths = array[photo_path]
+  where photo_path is not null and cardinality(photo_paths) = 0;
+update public.messages set photo_moments = jsonb_build_object(photo_path, refugio_item_id)
+  where photo_path is not null and refugio_item_id is not null and photo_moments = '{}'::jsonb;
 alter table public.messages drop constraint if exists messages_content_check;
-alter table public.messages add constraint messages_content_check check (char_length(content) > 0 or photo_path is not null);
+alter table public.messages add constraint messages_content_check
+  check (char_length(content) > 0 or photo_path is not null or cardinality(photo_paths) > 0);
 
 -- Caja de ideas: lo que a Mireya le gustaría que su scrapbook tuviera después.
 create table if not exists public.scrapbook_ideas (

@@ -118,11 +118,11 @@ SEGURIDAD Y FIDELIDAD:
   año: nunca lo tomes de otro recuerdo ni lo adivines. Si otro recuerdo del
   mismo momento sí trae la fecha completa («Fecha: 2026-09-17», «pasó el …»),
   usa esa. Si no hay año, no calcules cuánto tiempo ha pasado.
-- Si el mensaje trae una foto, la ves SOLO en ese mensaje: coméntala con
+- Si el mensaje trae una o varias fotos, las ves SOLO en ese mensaje: coméntalas con
   calidez y detalle (colores, ambiente, lo que se nota), sin inventar quién
   aparece, dónde fue ni qué pasó si nadie lo dice; pregúntalo con cariño. En
-  los mensajes siguientes una foto anterior aparece solo como «[foto]»: ya no
-  la ves, así que no describas detalles nuevos de ella.
+  los mensajes siguientes las fotos anteriores aparecen solo como «[foto]» o
+  «[3 fotos]»: ya no las ves, así que no describas detalles nuevos de ellas.
 - No inventes ni reveles contraseñas, ubicaciones privadas, datos bancarios u
   otra información sensible. Si se solicita, explica brevemente que no puedes
   ayudar con ello y ofrece conversar sobre información pública disponible.
@@ -423,20 +423,20 @@ class CVAgent:
         if last_error:
             raise last_error
 
-    def stream_chat(self, user_message: str, photo: tuple[bytes, str] | None = None) -> Iterator[str | StreamReset]:
+    def stream_chat(self, user_message: str, photos: list[tuple[bytes, str]] | None = None) -> Iterator[str | StreamReset]:
         """Genera texto incremental de Gemini usando el contexto RAG recuperado.
 
-        `photo` (bytes, tipo) va en este turno nada más, con resolución baja
-        (~250 tokens en la misma petición: no gasta peticiones de más).
+        `photos` [(bytes, tipo)] van en este turno nada más, con resolución baja
+        (~250 tokens cada una en la misma petición: no gasta peticiones de más).
         Puede emitir STREAM_RESET: quien consume debe descartar lo recibido.
         """
-        parts = []
-        if photo:
-            parts.append(types.Part.from_bytes(data=photo[0], mime_type=photo[1]))
-        parts.append(types.Part(text=user_message or "[Te compartió esta foto, sin texto]"))
+        photos = photos or []
+        parts = [types.Part.from_bytes(data=data, mime_type=mime) for data, mime in photos]
+        only_photos = "[Te compartió esta foto, sin texto]" if len(photos) == 1 else f"[Te compartió {len(photos)} fotos, sin texto]"
+        parts.append(types.Part(text=user_message or only_photos))
         self.history.append(types.Content(role="user", parts=parts))
-        config = self._generation_config(user_message or "una foto que compartió")
-        if photo:
+        config = self._generation_config(user_message or "unas fotos que compartió")
+        if photos:
             config = config.model_copy(update={"media_resolution": types.MediaResolution.MEDIA_RESOLUTION_LOW})
         output_parts: list[str] = []
         for text in self._stream_with_resilience(config):
@@ -451,10 +451,10 @@ class CVAgent:
                 types.Content(role="model", parts=[types.Part(text="".join(output_parts))])
             )
 
-    def chat(self, user_message: str, photo: tuple[bytes, str] | None = None) -> str:
+    def chat(self, user_message: str, photos: list[tuple[bytes, str]] | None = None) -> str:
         """Compatibilidad para consumidores que solicitan respuesta no streaming."""
         parts: list[str] = []
-        for text in self.stream_chat(user_message, photo):
+        for text in self.stream_chat(user_message, photos):
             if text is STREAM_RESET:
                 parts.clear()
             else:

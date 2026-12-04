@@ -157,7 +157,9 @@ class ChatRequest(BaseModel):
     # Responder el último mensaje ya guardado que se quedó sin respuesta, sin
     # que ella tenga que volver a escribirlo.
     retry: bool = False
-    # Una foto opcional (ya reducida en el celular); el mensaje puede ser solo la foto.
+    # Hasta 4 fotos (ya reducidas en el celular); el mensaje puede ser solo fotos.
+    photos: list[chat_photos.PhotoIn] = Field(default_factory=list, max_length=chat_photos.MAX_PHOTOS)
+    # Una sola foto, como la mandaba el chat antes de las varias fotos.
     photo_base64: str | None = Field(default=None, max_length=8_000_000)
     photo_type: str | None = Field(default=None, max_length=40)
 
@@ -198,18 +200,18 @@ def _history_for_session(session_id: uuid.UUID) -> list[types.Content]:
     """Devuelve solo la ventana reciente, en orden cronológico, para Gemini."""
     result = (
         get_supabase().table("messages")
-        .select("role,content,created_at,photo_path")
+        .select("role,content,created_at,photo_path,photo_paths")
         .eq("session_id", str(session_id))
         .order("created_at", desc=True)
         .limit(MAX_HISTORY_MESSAGES)
         .execute()
     )
     rows = list(reversed(result.data or []))
-    # Una foto solo la ve el modelo en su turno; después queda como «[foto]».
+    # Las fotos solo las ve el modelo en su turno; después quedan como «[foto]» o «[3 fotos]».
     return [
         types.Content(
             role="model" if row["role"] == "assistant" else "user",
-            parts=[types.Part(text=f"[foto] {row['content']}".strip() if row.get("photo_path") else row["content"])],
+            parts=[types.Part(text=f"{chat_photos.history_label(row)} {row['content']}".strip())],
         )
         for row in rows
     ]
@@ -343,29 +345,31 @@ def chat_with_persistence(
             raise HTTPException(status_code=409, detail="Esta conversación no tiene mensajes pendientes de respuesta.")
         user_row = last[0]
         user_message = user_row["content"]
-        photo = chat_photos.load(user_row["photo_path"]) if user_row.get("photo_path") else None
+        photos = chat_photos.load_all(user_row)
         logger.info(f"[reintento] respondiendo mensaje pendiente {user_row['id']}")
     else:
         user_message = body.message.strip()
-        if not user_message and not body.photo_base64:
+        incoming = list(body.photos)
+        if body.photo_base64 and not incoming:
+            incoming = [chat_photos.PhotoIn(photo_base64=body.photo_base64, photo_type=body.photo_type or "")]
+        if not user_message and not incoming:
             raise HTTPException(status_code=422, detail="El mensaje no puede estar vacío.")
         if len(user_message) > MAX_MESSAGE_LENGTH:
             raise HTTPException(status_code=400, detail=f"Mensaje demasiado largo (máx {MAX_MESSAGE_LENGTH} caracteres)")
         if SUSPICIOUS_PATTERNS.search(user_message):
             logger.warning(f"[posible_injection] mensaje sospechoso recibido: {user_message[:200]!r}")
-        photo = None
         row = {"session_id": str(body.session_id), "role": "user", "content": user_message}
-        if body.photo_base64:
-            photo_path, photo_bytes, photo_type = chat_photos.store(body.photo_base64, body.photo_type or "")
-            photo = (photo_bytes, photo_type)
-            row["photo_path"] = photo_path
+        photos = []
+        if incoming:
+            row["photo_paths"], photos = chat_photos.store_all(incoming)
         try:
             user_row = db.table("messages").insert(row).execute().data[0]
         except Exception:
-            chat_photos.remove_photo(row.get("photo_path"))
+            chat_photos.forget(row.get("photo_paths") or [])
             raise
         if session["title"] == "Nueva conversación":
-            db.table("chat_sessions").update({"title": user_message[:80] or "Una foto"}).eq("id", str(body.session_id)).execute()
+            fallback = "Una foto" if len(photos) == 1 else f"{len(photos)} fotos"
+            db.table("chat_sessions").update({"title": user_message[:80] or fallback}).eq("id", str(body.session_id)).execute()
 
     # La consulta se realiza DESPUÉS de persistir el mensaje actual: Gemini ve
     # únicamente los últimos N mensajes de esta sesión, nunca todo Supabase.
@@ -375,7 +379,7 @@ def chat_with_persistence(
 
     if not body.stream:
         try:
-            answer = agent.chat(user_message, photo)
+            answer = agent.chat(user_message, photos)
             db.table("messages").insert({"session_id": str(body.session_id), "role": "assistant", "content": answer}).execute()
             return ResponsesResponse(id=response_id, model="mireya-ai", created_at=created_at, status="completed", output=[OutputItem(content=[OutputTextContent(text=answer)])])
         except Exception:
@@ -387,10 +391,10 @@ def chat_with_persistence(
 
     def stream_events():
         # Los ids de los mensajes viajan en el stream para poder reaccionar a ellos sin recargar.
-        yield sse_event("response.created", {"type": "response.created", "user_message_id": user_row["id"], "photo_url": chat_photos.with_urls([user_row])[0].get("photo_url"), "response": {"id": response_id, "object": "response", "model": "mireya-ai", "created_at": created_at, "status": "in_progress"}})
+        yield sse_event("response.created", {"type": "response.created", "user_message_id": user_row["id"], "photo_urls": chat_photos.with_urls([user_row])[0].get("photo_urls"), "response": {"id": response_id, "object": "response", "model": "mireya-ai", "created_at": created_at, "status": "in_progress"}})
         parts: list[str] = []
         try:
-            for text in agent.stream_chat(user_message, photo):
+            for text in agent.stream_chat(user_message, photos):
                 if text is STREAM_RESET:
                     # La respuesta se cortó y vuelve a empezar: el frontend borra lo parcial.
                     parts.clear()
