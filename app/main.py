@@ -142,8 +142,9 @@ class ResponsesResponse(BaseModel):
 
 class CreateSessionRequest(BaseModel):
     title: str | None = None
-    # "nostalgia": la conversación nace de un momento del Refugio
-    mode: Literal["normal", "nostalgia"] = "normal"
+    # Quién escribe: "mireya" o "invitado" ("normal" = las de antes, como invitado).
+    # "nostalgia": Mireya, desde un momento del Refugio.
+    mode: Literal["normal", "invitado", "mireya", "nostalgia"] = "normal"
 
 
 class RenameSessionRequest(BaseModel):
@@ -233,7 +234,7 @@ def create_session(body: CreateSessionRequest):
 def list_sessions():
     result = (
         get_supabase().table("chat_sessions")
-        .select("id,title,created_at,updated_at")
+        .select("id,title,created_at,updated_at,chat_mode")
         .eq("user_id", DEFAULT_USER_ID)
         .order("updated_at", desc=True)
         .execute()

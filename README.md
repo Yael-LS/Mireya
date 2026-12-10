@@ -167,7 +167,7 @@ Si la extracción o Spotify fallan, el agente responde igual, solo que sin enlac
 
 El system prompt define a un biógrafo con humor que:
 
-- Habla **siempre en tercera persona** ("A Mireya le encanta…"), incluso al rechazar algo.
+- Adapta el trato a quien escribe, según `chat_mode`: al **invitado** le habla de Mireya en tercera persona sin atribuirle lo que cuenta él; a **Mireya** le habla de tú.
 - Da opiniones con personalidad sobre música, series, K-dramas o anime, **solo** cuando el contexto respalda el gusto, y nunca inventa letras, escenas, anécdotas ni opiniones.
 - Trata el contexto RAG como única fuente de hechos sobre Mireya.
 
