@@ -236,6 +236,13 @@ create table if not exists public.wall_posts (
 create index if not exists wall_posts_created_idx on public.wall_posts (created_at desc);
 -- Sin políticas: solo el backend (service role) puede leerlo o escribirlo.
 alter table public.wall_posts enable row level security;
+-- Canción, serie o enlace que acompaña; estrella de favoritas; dibujito elegido (null: lo pone la página).
+alter table public.wall_posts add column if not exists extra jsonb;
+alter table public.wall_posts add column if not exists favorite boolean not null default false;
+alter table public.wall_posts add column if not exists doodle text;
+alter table public.wall_posts drop constraint if exists wall_posts_check;
+alter table public.wall_posts drop constraint if exists wall_posts_not_empty;
+alter table public.wall_posts add constraint wall_posts_not_empty check (text <> '' or cardinality(photos) > 0 or extra is not null);
 
 -- El backend usa SUPABASE_SERVICE_ROLE_KEY. Si se habilita acceso directo desde
 -- el navegador, activa RLS y crea políticas ligadas a auth.uid() antes de ello.

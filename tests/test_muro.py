@@ -34,3 +34,18 @@ def test_el_dia_es_el_de_mexico():
 def test_pide_la_api_key(client, monkeypatch):
     monkeypatch.setattr(security, "SERVICE_API_KEY", "secreta")
     assert client.get("/api/muro").status_code == 401
+
+
+@pytest.mark.parametrize("extra", [
+    {"type": "link", "url": "javascript:alert(1)"},
+    {"type": "song", "spotify_id": "../x", "title": "august"},
+    {"type": "series", "tmdb_id": 0, "title": "x"},
+    {"type": "otra"},
+])
+def test_solo_se_acompana_con_algo_valido(client, extra):
+    assert client.post("/api/muro", json={"extra": extra}).status_code == 422
+
+
+@pytest.mark.parametrize("change", [{"doodle": "dragon"}, {"text": "x" * 2001}])
+def test_cambios_invalidos(client, change):
+    assert client.patch(f"/api/muro/{'0' * 8}-0000-4000-8000-{'0' * 12}", json=change).status_code == 422
