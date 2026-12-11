@@ -23,6 +23,7 @@ from app.database import get_supabase
 from app.diario import router as diario_router
 from app.diario_lock import router as diario_lock_router
 from app.ideas import router as ideas_router
+from app.muro import router as muro_router
 from app.recuerdos import check_happened_on, clean_caption, read_memory, remove_photo, router as recuerdos_router, upload_photo
 from app.profile_photo import router as profile_photo_router
 from app.refugio_lock import router as refugio_lock_router
@@ -84,6 +85,7 @@ app.include_router(refugio_router)
 app.include_router(ideas_router)
 app.include_router(diario_router)
 app.include_router(diario_lock_router)
+app.include_router(muro_router)
 app.include_router(profile_photo_router)
 app.include_router(recuerdos_router)
 app.include_router(acompana_router)

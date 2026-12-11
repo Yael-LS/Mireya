@@ -225,5 +225,17 @@ create table if not exists public.companion_months (
   updated_at timestamptz not null default now()
 );
 
+-- ---------- Nadie me preguntó: el muro de lo que anda haciendo ----------
+create table if not exists public.wall_posts (
+  id uuid primary key default gen_random_uuid(),
+  text text not null default '' check (char_length(text) <= 2000),
+  photos text[] not null default '{}',
+  created_at timestamptz not null default now(),
+  check (text <> '' or cardinality(photos) > 0)
+);
+create index if not exists wall_posts_created_idx on public.wall_posts (created_at desc);
+-- Sin políticas: solo el backend (service role) puede leerlo o escribirlo.
+alter table public.wall_posts enable row level security;
+
 -- El backend usa SUPABASE_SERVICE_ROLE_KEY. Si se habilita acceso directo desde
 -- el navegador, activa RLS y crea políticas ligadas a auth.uid() antes de ello.
