@@ -16,9 +16,9 @@ from pydantic import BaseModel, Field
 from slowapi import _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 
-from app import chat_photos
+from app import chat_audio, chat_photos
 from app.acompana import router as acompana_router
-from app.agent import CVAgent, STREAM_RESET
+from app.agent import CVAgent, Heard, STREAM_RESET, escuchar_audio
 from app.database import get_supabase
 from app.diario import router as diario_router
 from app.diario_lock import router as diario_lock_router
@@ -90,6 +90,7 @@ app.include_router(profile_photo_router)
 app.include_router(recuerdos_router)
 app.include_router(acompana_router)
 app.include_router(chat_photos.router)
+app.include_router(chat_audio.router)
 
 # Por defecto acepta clientes web; en producción se puede restringir con CORS_ORIGINS.
 cors_origins = [origin.strip() for origin in os.getenv("CORS_ORIGINS", "*").split(",") if origin.strip()]
@@ -165,6 +166,8 @@ class ChatRequest(BaseModel):
     # Una sola foto, como la mandaba el chat antes de las varias fotos.
     photo_base64: str | None = Field(default=None, max_length=8_000_000)
     photo_type: str | None = Field(default=None, max_length=40)
+    # Un audio (hasta 5 min) que el celular ya subió directo al bucket.
+    audio: chat_audio.AudioIn | None = None
 
 
 class IngestRequest(BaseModel):
@@ -203,7 +206,7 @@ def _history_for_session(session_id: uuid.UUID) -> list[types.Content]:
     """Devuelve solo la ventana reciente, en orden cronológico, para Gemini."""
     result = (
         get_supabase().table("messages")
-        .select("role,content,created_at,photo_path,photo_paths")
+        .select("role,content,created_at,photo_path,photo_paths,audio_path,audio_seconds,audio_transcript")
         .eq("session_id", str(session_id))
         .order("created_at", desc=True)
         .limit(MAX_HISTORY_MESSAGES)
@@ -211,10 +214,11 @@ def _history_for_session(session_id: uuid.UUID) -> list[types.Content]:
     )
     rows = list(reversed(result.data or []))
     # Las fotos solo las ve el modelo en su turno; después quedan como «[foto]» o «[3 fotos]».
+    # Los audios, como lo que se dijo en ellos.
     return [
         types.Content(
             role="model" if row["role"] == "assistant" else "user",
-            parts=[types.Part(text=f"{chat_photos.history_label(row)} {row['content']}".strip())],
+            parts=[types.Part(text=" ".join(t for t in [chat_photos.history_label(row), chat_audio.history_text(row), row["content"]] if t))],
         )
         for row in rows
     ]
@@ -254,7 +258,7 @@ def get_session_messages(session_id: uuid.UUID):
         .order("created_at")
         .execute()
     )
-    return chat_photos.with_urls(result.data or [])
+    return chat_audio.with_urls(chat_photos.with_urls(result.data or []))
 
 
 class ReactionRequest(BaseModel):
@@ -277,6 +281,37 @@ def react_to_message(session_id: uuid.UUID, message_id: uuid.UUID, body: Reactio
     return result.data[0]
 
 
+@app.delete("/api/sessions/{session_id}/messages/{message_id}", status_code=204, dependencies=[Depends(require_api_key)])
+def withdraw_message(session_id: uuid.UUID, message_id: uuid.UUID):
+    """«Detener»: quita su último mensaje mientras todavía no tiene respuesta, para
+    que lo corrija y lo vuelva a mandar. Si la respuesta ya llegó, no se toca."""
+    _session_or_404(session_id)
+    db = get_supabase()
+    last = (
+        db.table("messages").select("*").eq("session_id", str(session_id))
+        .order("created_at", desc=True).limit(1).execute().data
+    )
+    if not last or last[0]["id"] != str(message_id) or last[0]["role"] != "user":
+        raise HTTPException(status_code=409, detail="Ese mensaje ya tiene respuesta.")
+    message = last[0]
+    db.table("messages").delete().eq("id", str(message_id)).execute()
+    # Sus fotos y su audio se van del bucket (lo que guardó como momento tiene su copia).
+    chat_photos.forget(chat_photos.paths_of(message))
+    chat_audio.forget(message.get("audio_path"))
+    left = db.table("messages").select("id").eq("session_id", str(session_id)).limit(1).execute().data
+    if not left:
+        db.table("chat_sessions").update({"title": "Nueva conversación"}).eq("id", str(session_id)).execute()
+
+
+def _still_waiting(message_id: str) -> bool:
+    """¿Su mensaje sigue ahí? Si lo detuvo, ya no se gasta cuota en responderlo."""
+    try:
+        return bool(get_supabase().table("messages").select("id").eq("id", message_id).execute().data)
+    except Exception:
+        logger.exception("No se pudo revisar si el mensaje sigue pendiente")
+        return True
+
+
 @app.patch("/api/sessions/{session_id}", dependencies=[Depends(require_api_key)])
 def rename_session(session_id: uuid.UUID, body: RenameSessionRequest):
     _session_or_404(session_id)
@@ -291,6 +326,7 @@ def rename_session(session_id: uuid.UUID, body: RenameSessionRequest):
 def delete_session(session_id: uuid.UUID):
     _session_or_404(session_id)
     chat_photos.forget_session(session_id)
+    chat_audio.forget_session(session_id)
     get_supabase().table("chat_sessions").delete().eq("id", str(session_id)).execute()
 
 
@@ -349,13 +385,21 @@ def chat_with_persistence(
         user_row = last[0]
         user_message = user_row["content"]
         photos = chat_photos.load_all(user_row)
+        audio = None
+        if user_row.get("audio_path"):
+            if user_row.get("audio_transcript") is not None:
+                # Ya se había escuchado: no se gasta otra vez en transcribirlo.
+                audio = Heard(user_row["audio_transcript"], None, user_row.get("audio_seconds") or 0)
+            else:
+                data, mime = chat_audio.load(user_row["audio_path"])
+                audio = (data, mime, user_row.get("audio_seconds") or 0)
         logger.info(f"[reintento] respondiendo mensaje pendiente {user_row['id']}")
     else:
         user_message = body.message.strip()
         incoming = list(body.photos)
         if body.photo_base64 and not incoming:
             incoming = [chat_photos.PhotoIn(photo_base64=body.photo_base64, photo_type=body.photo_type or "")]
-        if not user_message and not incoming:
+        if not user_message and not incoming and not body.audio:
             raise HTTPException(status_code=422, detail="El mensaje no puede estar vacío.")
         if len(user_message) > MAX_MESSAGE_LENGTH:
             raise HTTPException(status_code=400, detail=f"Mensaje demasiado largo (máx {MAX_MESSAGE_LENGTH} caracteres)")
@@ -363,26 +407,42 @@ def chat_with_persistence(
             logger.warning(f"[posible_injection] mensaje sospechoso recibido: {user_message[:200]!r}")
         row = {"session_id": str(body.session_id), "role": "user", "content": user_message}
         photos = []
-        if incoming:
-            row["photo_paths"], photos = chat_photos.store_all(incoming)
+        audio = None
+        if body.audio:
+            data, mime, seconds = chat_audio.check(body.audio)
+            audio = (data, mime, seconds)
+            row["audio_path"], row["audio_seconds"] = body.audio.path, seconds
         try:
+            if incoming:
+                row["photo_paths"], photos = chat_photos.store_all(incoming)
             user_row = db.table("messages").insert(row).execute().data[0]
         except Exception:
             chat_photos.forget(row.get("photo_paths") or [])
+            chat_audio.forget(row.get("audio_path"))
             raise
         if session["title"] == "Nueva conversación":
-            fallback = "Una foto" if len(photos) == 1 else f"{len(photos)} fotos"
+            fallback = "Un audio" if audio and not photos else "Una foto" if len(photos) == 1 else f"{len(photos)} fotos"
             db.table("chat_sessions").update({"title": user_message[:80] or fallback}).eq("id", str(body.session_id)).execute()
 
     # La consulta se realiza DESPUÉS de persistir el mensaje actual: Gemini ve
     # únicamente los últimos N mensajes de esta sesión, nunca todo Supabase.
     agent = CVAgent(history=_history_for_session(body.session_id)[:-1], mode=session.get("chat_mode") or "normal")
+
+    def listen() -> Heard | None:
+        """Escucha el audio del mensaje (si no se había escuchado) y guarda lo que dice."""
+        if not isinstance(audio, tuple):
+            return audio
+        data, mime, seconds = audio
+        heard = escuchar_audio(agent.client, data, mime, seconds, user_message)
+        db.table("messages").update({"audio_transcript": heard.transcript}).eq("id", user_row["id"]).execute()
+        return heard
+
     response_id = f"resp_{uuid.uuid4().hex}"
     created_at = int(time.time())
 
     if not body.stream:
         try:
-            answer = agent.chat(user_message, photos)
+            answer = agent.chat(user_message, photos, listen())
             db.table("messages").insert({"session_id": str(body.session_id), "role": "assistant", "content": answer}).execute()
             return ResponsesResponse(id=response_id, model="mireya-ai", created_at=created_at, status="completed", output=[OutputItem(content=[OutputTextContent(text=answer)])])
         except Exception:
@@ -396,8 +456,15 @@ def chat_with_persistence(
         # Los ids de los mensajes viajan en el stream para poder reaccionar a ellos sin recargar.
         yield sse_event("response.created", {"type": "response.created", "user_message_id": user_row["id"], "photo_urls": chat_photos.with_urls([user_row])[0].get("photo_urls"), "response": {"id": response_id, "object": "response", "model": "mireya-ai", "created_at": created_at, "status": "in_progress"}})
         parts: list[str] = []
+        still_waiting = lambda: _still_waiting(user_row["id"])
         try:
-            for text in agent.stream_chat(user_message, photos):
+            heard = listen()
+        except Exception:
+            logger.exception("No se pudo escuchar el audio")
+            yield sse_event("error", {"type": "error", "message": "No alcancé a escuchar tu audio. Ya está guardado: pide la respuesta otra vez en un ratito."})
+            return
+        try:
+            for text in agent.stream_chat(user_message, photos, heard, still_waiting):
                 if text is STREAM_RESET:
                     # La respuesta se cortó y vuelve a empezar: el frontend borra lo parcial.
                     parts.clear()
@@ -407,7 +474,7 @@ def chat_with_persistence(
                 yield sse_event("response.output_text.delta", {"type": "response.output_text.delta", "response_id": response_id, "delta": text})
             answer = "".join(parts)
             message_id = None
-            if answer:
+            if answer and still_waiting():
                 message_id = db.table("messages").insert({"session_id": str(body.session_id), "role": "assistant", "content": answer}).execute().data[0]["id"]
             yield sse_event("response.completed", {"type": "response.completed", "message_id": message_id, "response": {"id": response_id, "object": "response", "model": "mireya-ai", "created_at": created_at, "status": "completed"}})
         except Exception:

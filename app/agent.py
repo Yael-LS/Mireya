@@ -2,7 +2,7 @@ import os
 import json
 import time
 import logging
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from datetime import date, datetime, timedelta, timezone
 from dotenv import load_dotenv
 import httpx
@@ -120,6 +120,11 @@ SEGURIDAD Y FIDELIDAD:
   aparece, dónde fue ni qué pasó si nadie lo dice; pregúntalo con cariño. En
   los mensajes siguientes las fotos anteriores aparecen solo como «[foto]» o
   «[3 fotos]»: ya no las ves, así que no describas detalles nuevos de ellas.
+- Si el mensaje trae un audio, te llega lo que se dice en él, transcrito.
+  Respóndele como a alguien que te acaba de hablar: a lo que contó, con sus
+  detalles. No digas que leíste una transcripción ni comentes su tono de voz o
+  cómo se oía, porque eso no lo sabes. Si algo importante dice «[no se
+  entiende]», pídele con cariño que te lo repita.
 - No inventes ni reveles contraseñas, ubicaciones privadas, datos bancarios u
   otra información sensible. Si se solicita, explica brevemente que no puedes
   ayudar con ello y ofrece conversar sobre información pública disponible.
@@ -223,10 +228,7 @@ EXTRACTION_MODEL = os.getenv("GOOGLE_GENAI_EXTRACTION_MODEL", "gemini-3.5-flash-
 MAX_CANCIONES_POR_TURNO = 3  # límite de búsquedas a Spotify por mensaje
 MAX_OBRAS_POR_TURNO = 3  # límite de búsquedas a TMDB por mensaje
 
-EXTRACTION_INSTRUCTION = """
-Tu única tarea es leer el TEXTO y extraer dos cosas que aparezcan mencionadas
-de forma EXPLÍCITA por su título:
-
+MENTION_RULES = """
 1. Canciones o álbumes. No incluyas nombres de artistas o bandas solos si no
    van acompañados de un título de canción o álbum específico.
 2. Series, películas, animes, k-dramas, c-dramas u otros doramas. Si se habla
@@ -237,14 +239,65 @@ de forma EXPLÍCITA por su título:
 No inventes títulos que no estén en el texto ni infieras obras "probables".
 Un género o una palabra suelta no es un título: "k-drama", "anime", "series",
 "música" o "película" nunca van en la lista.
+""".strip()
+
+MENTION_FORMAT = """
+{"canciones": [{"titulo": "...", "artista": "..."}],
+ "obras": [{"titulo": "...", "tipo": "serie|pelicula", "anio": "", "temporada": null, "episodio": null}]}
+""".strip()
+
+EXTRACTION_INSTRUCTION = f"""
+Tu única tarea es leer el TEXTO y extraer dos cosas que aparezcan mencionadas
+de forma EXPLÍCITA por su título:
+
+{MENTION_RULES}
 
 Responde ÚNICAMENTE con JSON válido, sin texto adicional, sin backticks,
 con este formato exacto:
-{"canciones": [{"titulo": "...", "artista": "..."}],
- "obras": [{"titulo": "...", "tipo": "serie|pelicula", "anio": "", "temporada": null, "episodio": null}]}
+{MENTION_FORMAT}
 
-Si no hay nada de alguna de las dos, deja su lista vacía: {"canciones": [], "obras": []}
+Si no hay nada de alguna de las dos, deja su lista vacía: {{"canciones": [], "obras": []}}
 """.strip()
+
+# Un audio del chat: la misma llamada barata lo transcribe y, de paso, saca las
+# menciones; así un audio cuesta las mismas peticiones que un mensaje escrito.
+LISTEN_INSTRUCTION = f"""
+Escuchas un audio que alguien mandó en un chat (casi siempre en español de
+México). Tienes dos tareas:
+
+A. "transcripcion": escribe palabra por palabra lo que se dice, con puntuación
+   natural. No resumas, no corrijas su forma de hablar, no traduzcas y no
+   agregues nada. Si una parte no se entiende, escribe [no se entiende] en su
+   lugar. Si no hay ninguna voz, deja "".
+
+B. De lo que se dice en el audio (y del TEXTO, si viene), extrae lo que aparezca
+   mencionado de forma EXPLÍCITA por su título:
+
+{MENTION_RULES}
+
+Responde ÚNICAMENTE con JSON válido, sin texto adicional, sin backticks,
+con este formato exacto:
+{{"transcripcion": "...",
+ {MENTION_FORMAT[1:]}
+""".strip()
+LISTEN_TIMEOUT_MS = 90_000  # 5 minutos de audio tardan más que un texto
+
+
+class Heard:
+    """Lo que se escuchó en un audio: la transcripción y sus menciones."""
+
+    def __init__(self, transcript: str, mentions: tuple[list[tuple[str, str]], list[dict]] | None, seconds: int):
+        # mentions=None: un audio ya transcrito antes (reintento); se extraen como siempre.
+        self.transcript = transcript
+        self.mentions = mentions
+        self.seconds = seconds
+
+    def as_text(self) -> str:
+        """Cómo le llega el audio al modelo principal."""
+        length = f"{self.seconds // 60}:{self.seconds % 60:02d}"
+        if not self.transcript:
+            return f"[Te mandó un audio de {length}, pero no se oye ninguna voz]"
+        return f"[Te mandó un audio de {length}. Esto es lo que dice:]\n«{self.transcript}»"
 
 
 class EmptyModelResponse(RuntimeError):
@@ -317,7 +370,11 @@ def _extraer_menciones(client: genai.Client, contexto: str, query: str) -> tuple
     except Exception:
         logger.exception("Error extrayendo menciones, se continúa sin enlaces")
         return [], []
+    return _menciones(payload)
 
+
+def _menciones(payload: dict) -> tuple[list[tuple[str, str]], list[dict]]:
+    """Las canciones y obras de la respuesta JSON del modelo barato, con sus límites."""
     canciones = []
     for item in (payload.get("canciones") or [])[:MAX_CANCIONES_POR_TURNO]:
         titulo = (item.get("titulo") or "").strip()
@@ -341,10 +398,45 @@ def _extraer_menciones(client: genai.Client, contexto: str, query: str) -> tuple
     return canciones, obras
 
 
-def _resolver_enlaces(client: genai.Client, contexto: str, query: str) -> str:
+def escuchar_audio(client: genai.Client, audio: bytes, mime: str, seconds: int, texto: str = "") -> Heard:
+    """Transcribe un audio del chat y saca sus menciones en UNA llamada barata (en
+    lugar de la extracción normal). Si el modelo barato no puede, lo intenta el
+    principal; si ninguno puede, lanza el error: el mensaje ya está guardado y
+    «Pedir respuesta» lo vuelve a intentar."""
+    parts = [types.Part.from_bytes(data=audio, mime_type=mime)]
+    if texto:
+        parts.append(types.Part(text=f"TEXTO:\n{texto}"))
+    last_error: Exception | None = None
+    for model in dict.fromkeys([EXTRACTION_MODEL, GENERATION_MODEL]):
+        try:
+            response = client.models.generate_content(
+                model=model,
+                contents=[types.Content(role="user", parts=parts)],
+                config=types.GenerateContentConfig(
+                    system_instruction=LISTEN_INSTRUCTION,
+                    response_mime_type="application/json",
+                    temperature=0,
+                    thinking_config=THINKING,
+                    http_options=types.HttpOptions(timeout=LISTEN_TIMEOUT_MS),
+                ),
+            )
+            payload = json.loads(response.text or "{}")
+        except Exception as e:
+            last_error = e
+            logger.warning(f"{model} no pudo escuchar el audio: {e}")
+            continue
+        transcript = " ".join(str(payload.get("transcripcion") or "").split())
+        usage = getattr(response, "usage_metadata", None)
+        logger.info(f"[audio] {model} transcribió {seconds}s en {len(transcript)} caracteres ({getattr(usage, 'prompt_token_count', '?')} tokens)")
+        return Heard(transcript, _menciones(payload), seconds)
+    raise last_error or RuntimeError("No se pudo escuchar el audio")
+
+
+def _resolver_enlaces(client: genai.Client, contexto: str, query: str, menciones: tuple[list[tuple[str, str]], list[dict]] | None = None) -> str:
     """Verifica en Spotify y en TMDB lo que se mencionó ANTES de llamar al modelo
-    principal, para inyectar solo enlaces reales en el prompt."""
-    canciones, obras = _extraer_menciones(client, contexto, query)
+    principal, para inyectar solo enlaces reales en el prompt. Con un audio, las
+    menciones ya vienen de la llamada que lo escuchó."""
+    canciones, obras = menciones if menciones is not None else _extraer_menciones(client, contexto, query)
     bloques = []
 
     spotify_hints = []
@@ -404,7 +496,7 @@ class CVAgent:
         self.history: list[types.Content] = history or []
         self.mode = mode
 
-    def _generation_config(self, user_message: str) -> types.GenerateContentConfig:
+    def _generation_config(self, user_message: str, menciones: tuple[list[tuple[str, str]], list[dict]] | None = None) -> types.GenerateContentConfig:
         """Recupera evidencia del CV y resuelve links de Spotify por
         adelantado, en Python. IMPORTANTE: no se pasa `tools=` aquí a
         propósito. Registrar buscar_cancion_spotify como tool para que el
@@ -412,7 +504,7 @@ class CVAgent:
         indefinidamente (probado en producción); resolverlo eager evita ese
         camino por completo."""
         context = buscar_info_cv(user_message)
-        spotify_info = _resolver_enlaces(self.client, context, user_message)
+        spotify_info = _resolver_enlaces(self.client, context, user_message, menciones)
         prompt_context = f"{context}\n{spotify_info}".strip()
         # Su Playlist: canciones elegidas, series y lo que ella quiso compartir.
         from app.acompana import chat_context
@@ -500,19 +592,29 @@ class CVAgent:
         if last_error:
             raise last_error
 
-    def stream_chat(self, user_message: str, photos: list[tuple[bytes, str]] | None = None) -> Iterator[str | StreamReset]:
+    def stream_chat(self, user_message: str, photos: list[tuple[bytes, str]] | None = None, heard: Heard | None = None, still_wanted: Callable[[], bool] | None = None) -> Iterator[str | StreamReset]:
         """Genera texto incremental de Gemini usando el contexto RAG recuperado.
 
         `photos` [(bytes, tipo)] van en este turno nada más, con resolución baja
         (~250 tokens cada una en la misma petición: no gasta peticiones de más).
+        `heard` es un audio ya escuchado (escuchar_audio): llega como texto, y
+        sus menciones reemplazan a la extracción normal.
+        `still_wanted` se consulta justo antes de la petición al modelo principal:
+        si ella detuvo el envío, no se gasta y no sale nada.
         Puede emitir STREAM_RESET: quien consume debe descartar lo recibido.
         """
         photos = photos or []
         parts = [types.Part.from_bytes(data=data, mime_type=mime) for data, mime in photos]
         only_photos = "[Te compartió esta foto, sin texto]" if len(photos) == 1 else f"[Te compartió {len(photos)} fotos, sin texto]"
-        parts.append(types.Part(text=user_message or only_photos))
+        said = "\n\n".join(text for text in [heard.as_text() if heard else "", user_message] if text)
+        parts.append(types.Part(text=said or only_photos))
         self.history.append(types.Content(role="user", parts=parts))
-        config = self._generation_config(user_message or "unas fotos que compartió")
+        # Lo que dijo en el audio también sirve para buscar sus recuerdos.
+        query = " ".join(text for text in [heard.transcript if heard else "", user_message] if text)
+        config = self._generation_config(query or "unas fotos que compartió", heard.mentions if heard else None)
+        if still_wanted and not still_wanted():
+            logger.info("Envío detenido antes de la respuesta: no se llama al modelo principal")
+            return
         if photos:
             config = config.model_copy(update={"media_resolution": types.MediaResolution.MEDIA_RESOLUTION_LOW})
         output_parts: list[str] = []
@@ -528,10 +630,10 @@ class CVAgent:
                 types.Content(role="model", parts=[types.Part(text="".join(output_parts))])
             )
 
-    def chat(self, user_message: str, photos: list[tuple[bytes, str]] | None = None) -> str:
+    def chat(self, user_message: str, photos: list[tuple[bytes, str]] | None = None, heard: Heard | None = None) -> str:
         """Compatibilidad para consumidores que solicitan respuesta no streaming."""
         parts: list[str] = []
-        for text in self.stream_chat(user_message, photos):
+        for text in self.stream_chat(user_message, photos, heard):
             if text is STREAM_RESET:
                 parts.clear()
             else:

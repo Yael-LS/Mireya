@@ -246,3 +246,13 @@ alter table public.wall_posts add constraint wall_posts_not_empty check (text <>
 
 -- El backend usa SUPABASE_SERVICE_ROLE_KEY. Si se habilita acceso directo desde
 -- el navegador, activa RLS y crea políticas ligadas a auth.uid() antes de ello.
+
+-- Audios en el chat (uno por mensaje, hasta 5 minutos): viven en el bucket
+-- privado «refugio» (carpeta chat/audio/). El modelo los escucha una vez; en el
+-- historial ve solo audio_transcript (lo que se dijo).
+alter table public.messages add column if not exists audio_path text;
+alter table public.messages add column if not exists audio_seconds int;
+alter table public.messages add column if not exists audio_transcript text;
+alter table public.messages drop constraint if exists messages_content_check;
+alter table public.messages add constraint messages_content_check
+  check (char_length(content) > 0 or photo_path is not null or cardinality(photo_paths) > 0 or audio_path is not null);
