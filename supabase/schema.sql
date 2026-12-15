@@ -256,3 +256,14 @@ alter table public.messages add column if not exists audio_transcript text;
 alter table public.messages drop constraint if exists messages_content_check;
 alter table public.messages add constraint messages_content_check
   check (char_length(content) > 0 or photo_path is not null or cardinality(photo_paths) > 0 or audio_path is not null);
+
+-- Videos en el chat (uno por mensaje, hasta 30 segundos): viven en el bucket
+-- privado «refugio» (carpeta chat/video/). El modelo los ve una vez; después
+-- solo usa video_notes (lo que se ve y lo que se dice).
+alter table public.messages add column if not exists video_path text;
+alter table public.messages add column if not exists video_seconds int;
+alter table public.messages add column if not exists video_poster text;
+alter table public.messages add column if not exists video_notes text;
+alter table public.messages drop constraint if exists messages_content_check;
+alter table public.messages add constraint messages_content_check
+  check (char_length(content) > 0 or photo_path is not null or cardinality(photo_paths) > 0 or audio_path is not null or video_path is not null);
