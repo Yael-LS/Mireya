@@ -1,4 +1,5 @@
 import os
+import re
 import json
 import time
 import logging
@@ -115,6 +116,13 @@ SEGURIDAD Y FIDELIDAD:
   año: nunca lo tomes de otro recuerdo ni lo adivines. Si otro recuerdo del
   mismo momento sí trae la fecha completa («Fecha: 2026-09-17», «pasó el …»),
   usa esa. Si no hay año, no calcules cuánto tiempo ha pasado.
+- El «hoy», «ayer» o «anoche» de un recuerdo cuentan desde el día en que Mireya
+  lo escribió, no desde hoy: si el encabezado dice qué días son, usa esos.
+  Nada de un recuerdo pasó «hoy» o «ayer» de esta conversación salvo que su
+  fecha sea justo esa. Si te cuentan algo de un día («ayer fui...», «el 17...»),
+  no digas qué hacía o sentía Mireya ese mismo día ni compares («mientras tú...,
+  ella...») a menos que un recuerdo traiga exactamente esa fecha: si no la trae,
+  no lo sabes.
 - Si el mensaje trae una o varias fotos, las ves SOLO en ese mensaje: coméntalas con
   calidez y detalle (colores, ambiente, lo que se nota), sin inventar quién
   aparece, dónde fue ni qué pasó si nadie lo dice; pregúntalo con cariño. En
@@ -207,12 +215,14 @@ seguir recordando.
 GUEST_REMINDER = (
     "RECUERDA: escribe un INVITADO, que no es Mireya. Lo que cuenta es suyo; lo del contexto es de ella, "
     "en tercera persona. Respóndele primero a lo que dijo, "
-    "y trae un recuerdo solo si se relaciona de verdad, sin encadenar más."
+    "y trae un recuerdo solo si se relaciona de verdad, sin encadenar más. "
+    "La fecha de un recuerdo sale solo de su encabezado: nunca digas que algo le pasó «ayer» si no es así."
 )
 MIREYA_REMINDER = (
     "RECUERDA: escribe MIREYA. Háblale de tú; nunca de «Mireya» o «ella» como si fuera otra persona. "
     "Respóndele primero a lo que dijo, "
-    "y trae un recuerdo solo si se relaciona de verdad, sin encadenar más."
+    "y trae un recuerdo solo si se relaciona de verdad, sin encadenar más. "
+    "La fecha de un recuerdo sale solo de su encabezado: nunca digas que algo le pasó «ayer» si no es así."
 )
 
 
@@ -361,15 +371,30 @@ def today_mx() -> date:
     return datetime.now(CDMX).date()
 
 
+# Palabras con las que Mireya ubica lo que cuenta respecto al día en que escribe.
+RELATIVE_DAYS = re.compile(r"\b(hoy|ayer|anoche|antier|anteayer|antenoche)\b", re.IGNORECASE)
+
+
 def memory_header(result: dict) -> str:
-    """Encabezado de un resultado del RAG, con la fecha del recuerdo si la tiene."""
+    """Encabezado de un resultado del RAG, con la fecha del recuerdo si la tiene.
+
+    Si el recuerdo solo tiene la fecha en que se contó y dice «hoy» o «ayer», el
+    encabezado dice a qué días se refieren: el modelo confundía el «ayer» de un
+    recuerdo con el «ayer» de la conversación y le inventaba a Mireya lo que
+    «le pasó ayer»."""
     header = result["section"]
     try:
         if result.get("happened_on"):
             return f"{header} · pasó el {fecha_larga(date.fromisoformat(result['happened_on']))}"
         if result.get("created_at"):
             told = datetime.fromisoformat(result["created_at"]).astimezone(CDMX).date()
-            return f"{header} · contado el {fecha_larga(told)}"
+            header = f"{header} · contado el {fecha_larga(told)}"
+            if RELATIVE_DAYS.search(result.get("text") or ""):
+                header += (
+                    f" · en este texto «hoy» es el {fecha_larga(told)} y «ayer» o «anoche», "
+                    f"el {fecha_larga(told - timedelta(days=1))}; no son el hoy ni el ayer de esta conversación"
+                )
+            return header
     except ValueError:
         logger.warning(f"[RAG] fecha ilegible en un recuerdo: {result.get('happened_on') or result.get('created_at')!r}")
     return header
